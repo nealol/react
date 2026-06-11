@@ -30,11 +30,16 @@ the biggest structural win for large Flight payloads.
 
 ## Files
 
-- `ReactServerStreamConfigAnt.js` — the `react-server` stream config. `Chunk =
+- `ReactServerStreamConfigAnt.js` — the `react-server` **write** config. `Chunk =
   string`; every byte op is a native call. Drop-in peer of
   `ReactServerStreamConfigNode.js`.
-- `ant_flight_native.c` — C glue exposing `ant:flight-native` to JS, using
-  `ant_str_flat_ptr` / `str_materialize` / `js_get_native`.
+- `ReactFlightClientStreamConfigAnt.js` — the `react-client` **read** config
+  (the in-process SSR decode). Replaces `TextDecoder` with a native UTF-8
+  *adopt* (`js_mkstr`), since Ant strings are already UTF-8. Peer of
+  `ReactFlightClientStreamConfigNode.js`.
+- `ant_flight_native.c` — C glue exposing `ant:flight-native` (both the write
+  side and the read-side `createDecoder`/`decodePartial`/`decodeFinal`), using
+  `ant_str_flat_ptr` / `str_materialize` / `js_mkstr` / `utf8_whatwg_decode`.
 - `flight_sink.rs` — the Rust `FlightSink` (bounded channel + `BytesMut`), the
   `FlightBody` stream for `Body::from_stream`, and the drain→`startFlowing`
   wake.
@@ -87,6 +92,46 @@ Here the bounded channel *is* the backpressure signal:
 3. Implement the embedder stubs: `js_call_start_flowing`, `flight_pin_string` /
    `flight_release_root` (borrow path only), `js_typedarray_bytes`, and the
    `scheduleWork` / `fastHash` / `base64Encode` exports noted in the C file.
+
+## Inline vs outline: do you embed the RSC payload for the browser?
+
+A single Flight render produces a **single encoding**. Each large string is
+either inlined in its JSON row or outlined into a byte-framed `:T` chunk — not
+both. `byteLengthOfChunk` is the per-`Request` switch. You therefore cannot get
+an inlined stream for SSR *and* an outlined stream for the browser out of one
+render; doing both means **two renders**, which re-runs your Server Components
+and risks non-deterministic divergence → hydration mismatch. Don't.
+
+Pick one encoding that both consumers share:
+
+### (A) No browser embed — pure SSR
+
+Set `byteLengthOfChunk = null` (inline everything). The whole payload stays JS
+strings, fed straight into the SSR Flight client via `processStringChunk` — no
+`TextEncoder`, no `TextDecoder`, no byte buffer. In this mode the Axum byte sink
+(`flight_sink.rs`) is **not used for Flight at all**; only Fizz's HTML output
+goes through it.
+
+### (B) You embed the RSC payload for the browser — RECOMMENDED when embedding
+
+Keep `byteLengthOfChunk` set (outline). One byte stream, teed:
+
+- **Browser:** embed the compact, outlined bytes (small payload, no double
+  escape — this cost lands on real user devices/networks, so keep it small).
+- **SSR:** decode the same bytes via `processBinaryChunk` +
+  `ReactFlightClientStreamConfigAnt.js`. On Ant this is memcpy-class (UTF-8
+  adopt), so the cost lands on your cheap server, not the user.
+
+The client dispatches per chunk — `typeof chunk === 'string'` →
+`processStringChunk`, else `processBinaryChunk` (`ReactFlightDOMClientNode.js`
+:77-82) — so a mixed stream is legal. A middle path (string-feed the ASCII
+structural rows, byte-decode only the outlined `:T` text) is possible but
+reaches into React's chunk framing (`NEXT_TWO_CHUNKS_ARE_ATOMIC`); not worth it
+unless (B)'s decode profiles hot, which on Ant it shouldn't.
+
+Rule of thumb: **embedding → (B)**. The string-feed fast path is a pure-SSR
+optimization; once the browser also needs the bytes, outline and make the
+SSR-side decode native.
 
 ## Recommended rollout
 

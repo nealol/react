@@ -150,8 +150,84 @@ void js_call_start_flowing(void *request, void *destination) {
 uint64_t flight_pin_string(ant_t *js, ant_value_t dest, ant_value_t str);
 void     flight_release_root(uint64_t token); /* clears the pin slot */
 
+/* ===========================================================================
+ * READ side: native UTF-8 decode for the in-process SSR Flight client
+ * (mirror of ReactFlightClientStreamConfigAnt.js).
+ *
+ * Replaces TextDecoder. Because Ant strings are UTF-8, decoding a UTF-8 byte
+ * buffer is a validate + adopt (js_mkstr) instead of a UTF-16 transcode. The
+ * only carried state is a split trailing multi-byte sequence (utf8_dec_t).
+ * =========================================================================== */
+
+#include "utf8.h"
+
+#define DECODER_TAG 0x44454331u /* 'DEC1' */
+
+/* createDecoder() -> opaque object holding a utf8_dec_t. */
+static ant_value_t js_create_decoder(ant_t *js, ant_value_t t, ant_value_t *a, int n) {
+  (void)t; (void)a; (void)n;
+  ant_value_t obj = mkobj(js, 0);
+  utf8_dec_t *dec = calloc(1, sizeof(utf8_dec_t));
+  dec->ignore_bom = true; /* Flight payloads carry no BOM */
+  js_set_native(obj, dec, DECODER_TAG);
+  return obj;
+}
+
+/* Shared body for partial/final. `fatal=false` (WHATWG replacement), `stream`
+ * controls whether a trailing partial sequence is pended (partial) or flushed
+ * to U+FFFD (final). */
+static ant_value_t decode_common(ant_t *js, ant_value_t decoder_obj,
+                                 ant_value_t u8, bool stream) {
+  utf8_dec_t *dec = (utf8_dec_t *)js_get_native(decoder_obj, DECODER_TAG);
+  if (!dec) return ANT_STRING("");
+
+  size_t len = 0;
+  const uint8_t *src = (const uint8_t *)js_typedarray_bytes(js, u8, &len);
+  if (!src || len == 0) {
+    if (!stream && dec->pend_pos > 0) {
+      /* dangling partial at end-of-stream -> single U+FFFD */
+      static const char repl[3] = {(char)0xEF, (char)0xBF, (char)0xBD};
+      dec->pend_pos = 0;
+      return js_mkstr(js, repl, 3);
+    }
+    return ANT_STRING("");
+  }
+
+  /* Worst case output size: pended bytes + input, +3 for a flushed replacement.
+   * Decode straight into a scratch buffer, then adopt it as an Ant UTF-8 string.
+   * (A tighter impl can skip the scratch copy and js_mkstr directly from `src`
+   * when dec->pend_pos == 0 and the buffer ends on a code-point boundary — the
+   * overwhelmingly common case — making this a pure adopt with no copy.) */
+  size_t cap = (size_t)dec->pend_pos + len + 3;
+  char *out = malloc(cap);
+  /* utf8_whatwg_decode consumes dec->pend_buf first, then src; on `stream` it
+   * re-pends a trailing incomplete sequence instead of emitting it. */
+  utf8proc_ssize_t out_len =
+    utf8_whatwg_decode(dec, src, len, out, /*fatal=*/false, stream);
+
+  ant_value_t s = (out_len > 0) ? js_mkstr(js, out, (size_t)out_len)
+                                : ANT_STRING("");
+  free(out);
+  return s;
+}
+
+/* readPartialStringChunk(decoder, u8) */
+static ant_value_t js_decode_partial(ant_t *js, ant_value_t t, ant_value_t *a, int n) {
+  (void)t;
+  if (n < 2) return ANT_STRING("");
+  return decode_common(js, a[0], a[1], /*stream=*/true);
+}
+
+/* readFinalStringChunk(decoder, u8) */
+static ant_value_t js_decode_final(ant_t *js, ant_value_t t, ant_value_t *a, int n) {
+  (void)t;
+  if (n < 2) return ANT_STRING("");
+  return decode_common(js, a[0], a[1], /*stream=*/false);
+}
+
 /* Module install: expose the functions above as `ant:flight-native`. */
 void ant_flight_native_install(ant_t *js, ant_value_t exports) {
+  /* write side (ReactServerStreamConfigAnt.js) */
   js_mkprop_fast(js, exports, "writeString", 11, js_mkfun_dyn(js_write_string));
   js_mkprop_fast(js, exports, "writeBinary", 11, js_mkfun_dyn(js_write_binary));
   js_mkprop_fast(js, exports, "byteLength", 10, js_mkfun_dyn(js_byte_length));
@@ -159,6 +235,12 @@ void ant_flight_native_install(ant_t *js, ant_value_t exports) {
   js_mkprop_fast(js, exports, "flushBuffered", 13, js_mkfun_dyn(js_flush_buffered));
   js_mkprop_fast(js, exports, "completeWriting", 15, js_mkfun_dyn(js_complete_writing));
   js_mkprop_fast(js, exports, "close", 5, js_mkfun_dyn(js_close));
+
+  /* read side (ReactFlightClientStreamConfigAnt.js) */
+  js_mkprop_fast(js, exports, "createDecoder", 13, js_mkfun_dyn(js_create_decoder));
+  js_mkprop_fast(js, exports, "decodePartial", 13, js_mkfun_dyn(js_decode_partial));
+  js_mkprop_fast(js, exports, "decodeFinal", 11, js_mkfun_dyn(js_decode_final));
+
   /* scheduleWork, fastHash, base64Encode, closeWithError omitted for brevity:
    * scheduleWork -> post to the engine loop; fastHash -> xxhash; base64Encode ->
    * include/base64.h; closeWithError -> flight_sink_close + record the error. */
